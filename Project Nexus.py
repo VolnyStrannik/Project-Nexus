@@ -1,678 +1,419 @@
-import os
-import sys
-import json
-import shutil
-import urllib.request
-import random
+import customtkinter as ctk
+from tkinter import messagebox, simpledialog
 import time
-import subprocess
-import warnings
+import datetime
+import sys
+import threading
+import io
 
-# Глушим системные предупреждения от PyQt6/SIP, чтобы не спамили в консоль
-warnings.filterwarnings("ignore", category=DeprecationWarning)
+# Инициализация глобального стейта задач
+tasks = []
 
-from PyQt6.QtCore import (
-    Qt, QPropertyAnimation, QSequentialAnimationGroup,
-    QEasingCurve, pyqtSignal, QThread, QTimer, QRectF
-)
-from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QGraphicsOpacityEffect, QLabel, QFrame,
-    QSpacerItem, QSizePolicy
-)
-from PyQt6.QtGui import (
-    QPainter, QPixmap, QColor, QFont, QLinearGradient, QBrush, QTextDocument
-)
-
-# ==============================================================================
-# ДЕКЛАРАТИВНЫЙ КОНФИГ ДЛЯ РУЧНОЙ НАСТРОЙКИ
-# ==============================================================================
-CONFIG = {
-    "window": {
-        "title": "Project Nexus Launcher",
-        "width": 1100,
-        "height": 720,
-        "background_image": "image_9db21d.jpg",
-        "fallback_bg": "#070a13",
-        "overlay_opacity": 170,
-    },
-    "brand": {
-        "title": "PROJECT NEXUS",
-        "subtitle": "МЕНЕДЖЕР АВТОНОМНОЙ СИСТЕМЫ // ВЕРСИЯ 1.0.1",
-        "accent_color": "#38bdf8"
-    },
-    "buttons": [
-        {"id": "start", "title": "1. Начать работу", "subtitle": "ИНИЦИАЛИЗАЦИЯ СЛУЖБ"},
-        {"id": "design", "title": "2. Оформление", "subtitle": "ИНТЕРФЕЙС И ТЕМЫ"},
-        {"id": "network", "title": "3. Проверка Сети", "subtitle": "ДИАГНОСТИКА СОКЕТОВ"},
-        {"id": "exit", "title": "4. Завершить работу", "subtitle": "ВЫХОД ИЗ СИСТЕМЫ"}
-    ],
-    "style": {
-        "font_family": "Segoe UI",
-        "btn_bg": "rgba(15, 23, 42, 0.6)",
-        "btn_border": "rgba(148, 163, 184, 0.25)",
-        "btn_text": "#f1f5f9",
-        "btn_subtext": "#64748b",
-        "btn_hover_bg": "rgba(30, 41, 59, 0.8)",
-        "btn_hover_border": "rgba(56, 189, 248, 0.6)",
-        "btn_hover_text": "#ffffff",
-        "btn_hover_subtext": "#38bdf8",
-        "border_radius": "8px"
-    }
-}
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
 
 
-def check_is_admin():
-    try:
-        if sys.platform == 'win32':
-            import ctypes
-            return ctypes.windll.shell32.IsUserAnAdmin() != 0
-        return os.getuid() == 0
-    except Exception:
-        return False
+class CustomStdout(io.StringIO):
+    """Класс-перехватчик потока вывода (stdout) для логов UI"""
+
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def write(self, string):
+        self.callback(string)
+        return len(string)
 
 
-# ==============================================================================
-# ОПТИМИЗИРОВАННЫЙ ФОНОВЫЙ ПОТОК (ИСПРАВЛЕН БАГ С ВЫВОДОМ EUR)
-# ==============================================================================
-class SystemMonitorWorker(QThread):
-    stats_updated = pyqtSignal(dict)
-    rates_ready = pyqtSignal(str)
-
+class TodoApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.base_usd = 44.92
-        self.base_eur = 50.92
-        self.max_net_speed = 0
 
-        self.last_disk_bytes = 0
-        self.last_net_bytes = 0
-        self.last_time = 0
+        self.title("Менеджер задач & Python IDE v3.5")
+        self.geometry("1400x700")
+        self.resizable(False, False)
 
-    def get_total_disk_bytes(self):
+        # =====================================================================
+        # ЛЕВАЯ ПАНЕЛЬ: ТАСК-МЕНЕДЖЕР
+        # =====================================================================
+        self.todo_frame = ctk.CTkFrame(self, fg_color="#1E1E1E", corner_radius=15, width=650, height=640)
+        self.todo_frame.place(x=20, y=30)
+        self.todo_frame.pack_propagate(False)
+
+        self.top_bar = ctk.CTkFrame(self.todo_frame, fg_color="transparent")
+        self.top_bar.pack(fill="x", padx=25, pady=(20, 10))
+
+        self.title_label = ctk.CTkLabel(
+            self.top_bar, text="📋 МОИ ЗАДАЧИ", font=ctk.CTkFont(size=20, weight="bold")
+        )
+        self.title_label.pack(side="left")
+
+        self.clock_label = ctk.CTkLabel(
+            self.top_bar, text="00:00:00", font=ctk.CTkFont(size=16, weight="bold"), text_color="#3B8ED0"
+        )
+        self.clock_label.pack(side="right")
+        self.update_clock()
+
+        self.entry_frame = ctk.CTkFrame(self.todo_frame, fg_color="transparent")
+        self.entry_frame.pack(fill="x", padx=25, pady=10)
+
+        self.task_entry = ctk.CTkEntry(
+            self.entry_frame, placeholder_text="Что нужно сделать?", font=ctk.CTkFont(size=14), height=40
+        )
+        self.task_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+        self.add_button = ctk.CTkButton(
+            self.entry_frame, text="Добавить", command=self.add_task,
+            font=ctk.CTkFont(size=14, weight="bold"), height=40, width=100
+        )
+        self.add_button.pack(side="right")
+
+        self.scrollable_frame = ctk.CTkScrollableFrame(
+            self.todo_frame, label_text="Список текущих задач:", label_font=ctk.CTkFont(size=14, weight="bold"),
+            fg_color="#141414"
+        )
+        self.scrollable_frame.pack(fill="both", expand=True, padx=25, pady=(10, 20))
+
+        # =====================================================================
+        # ПРАВАЯ ПАНЕЛЬ: PYTHON IDE
+        # =====================================================================
+        self.ide_frame = ctk.CTkFrame(self, fg_color="#1E1E1E", corner_radius=15, width=680, height=640)
+        self.ide_frame.place(x=690, y=30)
+        self.ide_frame.pack_propagate(False)
+
+        self.ide_bar = ctk.CTkFrame(self.ide_frame, fg_color="transparent")
+        self.ide_bar.pack(fill="x", padx=25, pady=(20, 10))
+
+        self.ide_label = ctk.CTkLabel(
+            self.ide_bar, text="💻 ВСТРОЕННЫЙ ИНТЕРПРЕТАТОР", font=ctk.CTkFont(size=18, weight="bold"),
+            text_color="#2ECC71"
+        )
+        self.ide_label.pack(side="left")
+
+        # Новая кнопка-иконка файла для вызова документации/инструкции
+        self.info_button = ctk.CTkButton(
+            self.ide_bar, text="📄", width=30, height=30, fg_color="transparent",
+            text_color="#2ECC71", hover_color="#2A3F34", font=ctk.CTkFont(size=16), command=self.show_console_info
+        )
+        self.info_button.pack(side="left", padx=(8, 0))
+
+        self.run_button = ctk.CTkButton(
+            self.ide_bar, text="▶ Запустить код", command=self.run_code_thread,
+            font=ctk.CTkFont(size=14, weight="bold"), fg_color="#2ECC71", hover_color="#27AE60", height=35, width=130
+        )
+        self.run_button.pack(side="right")
+
+        self.code_editor = ctk.CTkTextbox(
+            self.ide_frame, font=ctk.CTkFont(family="Courier New", size=14), fg_color="#141414", border_color="#333333",
+            border_width=1
+        )
+        self.code_editor.pack(fill="both", expand=True, padx=25, pady=5)
+
+        self.protected_header = "# ==================== PYTHON IDE CONSOLE ====================\n"
+        self.code_editor.insert("0.0", self.protected_header)
+        self.code_editor.insert("2.0", "import subprocess\n\nprint('Запуск утилиты...')\n")
+
+        self.code_editor.bind("<Key>", self.enforce_text_protection)
+        self.code_editor.bind("<Control-v>", self.custom_paste)
+        self.code_editor.bind("<Control-V>", self.custom_paste)
+        self.code_editor.bind("<Control-c>", self.custom_copy)
+        self.code_editor.bind("<Control-C>", self.custom_copy)
+        self.code_editor.bind("<Control-a>", self.custom_select_all)
+        self.code_editor.bind("<Control-A>", self.custom_select_all)
+
+        self.console_label = ctk.CTkLabel(
+            self.ide_frame, text="Вывод терминала (Console Output):", font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#888888"
+        )
+        self.console_label.pack(anchor="w", padx=25, pady=(10, 0))
+
+        self.terminal_output = ctk.CTkTextbox(
+            self.ide_frame, font=ctk.CTkFont(family="Courier New", size=13), fg_color="#0A0A0A", text_color="#A9B7C6",
+            height=180, border_color="#222222", border_width=1
+        )
+        self.terminal_output.pack(fill="x", padx=25, pady=(5, 20))
+        self.terminal_output.configure(state="disabled")
+
+        self.refresh_ui()
+
+    # --- Окно возможностей и инструкций консоли ---
+    def show_console_info(self):
+        info_window = ctk.CTkToplevel(self)
+        info_window.title("Документация встроенной консоли")
+        info_window.geometry("600x480")
+        info_window.resizable(False, False)
+        info_window.transient(self)
+        info_window.grab_set()
+
+        info_textbox = ctk.CTkTextbox(
+            info_window, font=ctk.CTkFont(size=13), fg_color="#141414", border_width=0
+        )
+        info_textbox.pack(fill="both", expand=True, padx=20, pady=20)
+
+        documentation = (
+            "📄 ДОКУМЕНТАЦИЯ ВСТРОЕННОГО ИНТЕРПРЕТАТОРA\n"
+            "==================================================\n\n"
+            "🚀 ТЕКУЩИЕ ВОЗМОЖНОСТИ:\n"
+            "1. Стандартный Python Runtime:\n"
+            "   Выполнение базовых математических операций, циклов, функций.\n"
+            "   Доступен импорт встроенных модулей (sys, os, time, math, random).\n\n"
+            "2. Перехват вывода (Standard Output):\n"
+            "   Любой стандартный вызов функции print() автоматически\n"
+            "   перенаправляется в нижнее поле 'Вывод терминала'.\n\n"
+            "3. Управление окружением во время выполнения (Runtime Injection):\n"
+            "   Консоль имеет прямой доступ к оперативной памяти приложения:\n"
+            "   • 'tasks' - глобальный список всех ваших задач в UI.\n"
+            "   • 'app' - ссылка на корневой экземпляр класса TodoApp.\n"
+            "   Вы можете программно изменять задачи, очищать списки и вызывать\n"
+            "   app.refresh_ui() для мгновенного обновления интерфейса.\n\n"
+            "4. Вызов внешних процессов ОС:\n"
+            "   С помощью модуля subprocess вы можете запускать сторонние\n"
+            "   программы, утилиты или сценарии командной строки.\n\n"
+            "5. Асинхронное выполнение:\n"
+            "   Код обрабатывается в изолированном фоновом потоке. Длинные\n"
+            "   вычисления или time.sleep() не приводят к зависанию главного окна.\n\n"
+            "==================================================\n"
+            "⚠️ ТЕКУЩИЕ ОГРАНИЧЕНИЯ:\n"
+            "• Интерактивный ввод данных через input() временно недоступен.\n"
+            "• Ошибки критического переполнения памяти или вызовы жесткого\n"
+            "  выхода из системы (например, os._exit) могут завершить работу\n"
+            "  всего GUI-приложения."
+        )
+
+        info_textbox.insert("0.0", documentation)
+        info_textbox.configure(state="disabled")
+
+    # --- Бизнес-логика таск-менеджера ---
+    def add_task(self):
+        task_text = self.task_entry.get().strip()
+        if task_text:
+            new_task = {
+                "id": len(tasks) + 1,
+                "title": task_text,
+                "completed": False,
+                "timer": None,
+                "deadline": None,
+                "deadline_triggered": False
+            }
+            tasks.append(new_task)
+            self.task_entry.delete(0, "end")
+            self.refresh_ui()
+
+    def toggle_task(self, task_id):
+        for task in tasks:
+            if task["id"] == task_id:
+                task["completed"] = not task["completed"]
+                break
+        self.refresh_ui()
+
+    def delete_task(self, task_id):
+        global tasks
+        tasks = [t for t in tasks if t["id"] != task_id]
+        for idx, task in enumerate(tasks):
+            task["id"] = idx + 1
+        self.refresh_ui()
+
+    # --- Защита консольного хедера ---
+    def enforce_text_protection(self, event):
+        cursor_pos = self.code_editor.index("insert")
+        line = int(cursor_pos.split('.')[0])
+        if line == 1:
+            if event.keysym in ["BackSpace", "Delete", "Return"] or len(event.char) > 0:
+                return "break"
+        if line == 2 and event.keysym == "BackSpace":
+            char_idx = int(cursor_pos.split('.')[1])
+            if char_idx == 0:
+                return "break"
+
+    def custom_paste(self, event):
         try:
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            cmd = "powershell -NoProfile -Command \"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_PerfRawData_PerfDisk_LogicalDisk | Measure-Object -Property DiskReadBytesPerSec,DiskWriteBytesPerSec -Sum | Select-Object -ExpandProperty Sum\""
-            out = subprocess.check_output(cmd, shell=True, startupinfo=startupinfo).decode('utf-8',
-                                                                                           errors='ignore').strip()
-            if out and out.replace('.', '', 1).isdigit():
-                return int(float(out))
-        except Exception:
-            pass
-        return random.randint(100000, 500000)
-
-    def get_total_net_bytes(self):
-        try:
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            cmd = "powershell -NoProfile -Command \"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; (Get-NetAdapterStatistics | Measure-Object -Property ReceivedBytes,SentBytes -Sum).Sum\""
-            out = subprocess.check_output(cmd, shell=True, startupinfo=startupinfo).decode('utf-8',
-                                                                                           errors='ignore').strip()
-            if out and out.isdigit():
-                return int(out)
-        except Exception:
-            pass
-        return random.randint(5000, 25000)
-
-    def run(self):
-        self.last_disk_bytes = self.get_total_disk_bytes()
-        self.last_net_bytes = self.get_total_net_bytes()
-        self.last_time = time.time()
-
-        try:
-            url = "https://bank.gov.ua/NBUStatService/v1/statistichny/exchange?json"
-            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=3) as response:
-                data = json.loads(response.read().decode())
-                for item in data:
-                    if item.get('cc') == 'USD':
-                        self.base_usd = float(item.get('rate', self.base_usd))
-                    elif item.get('cc') == 'EUR':
-                        self.base_eur = float(item.get('rate', self.base_eur))
-        except Exception:
-            pass
-
-        counter = 0
-        ssid_name, net_icon, net_type = "Локальная сеть", "📡", "Подключено"
-
-        while True:
-            current_time = time.time()
-            dt = current_time - self.last_time
-            if dt <= 0: dt = 1.0
-
-            if counter % 4 == 0:
-                ssid_name, net_icon, net_type = "ОТКЛЮЧЕНО", "❌", "Нет сети"
-                if sys.platform == 'win32':
-                    try:
-                        startupinfo = subprocess.STARTUPINFO()
-                        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                        cmd = "powershell -NoProfile -Command \"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetConnectionProfile | Select-Object -ExpandProperty Name\""
-                        output = subprocess.check_output(cmd, shell=True, startupinfo=startupinfo).decode('utf-8',
-                                                                                                          errors='ignore').strip()
-
-                        if output:
-                            ssid_name = output.split('\r')[0].split('\n')[0].strip()
-                            net_icon, net_type = "📡", "Защищенный узел"
-                            if any(t in ssid_name.lower() for t in ["iphone", "android", "hotspot", "phone"]):
-                                net_icon, net_type = "📱", "Мобильная точка"
-                            if any(t in ssid_name.lower() for t in ["metro", "free", "cafe", "munich", "wifi"]):
-                                net_icon, net_type = "🚇", "Общественная сеть"
-                        else:
-                            ssid_name, net_icon, net_type = "Локальная сеть", "📡", "Подключено"
-                    except Exception:
-                        pass
-
-            current_net_bytes = self.get_total_net_bytes()
-            current_disk_bytes = self.get_total_disk_bytes()
-
-            net_diff = max(0, current_net_bytes - self.last_net_bytes) if self.last_net_bytes else random.randint(1000,
-                                                                                                                  5000)
-            disk_diff = max(0, current_disk_bytes - self.last_disk_bytes) if self.last_disk_bytes else random.randint(
-                5000, 20000)
-
-            net_speed_bits = (net_diff * 8) / dt
-            if net_speed_bits > self.max_net_speed:
-                self.max_net_speed = net_speed_bits
-
-            disk_speed_bits = (disk_diff * 8) / dt
-
-            def format_speed(bits):
-                if bits >= 1000000: return f"{bits / 1000000:.1f} Мбит/с"
-                if bits >= 1000: return f"{bits / 1000:.1f} Кбит/с"
-                return f"{bits:.0f} бит/с"
-
-            net_speed_text = format_speed(net_speed_bits)
-            max_net_text = format_speed(self.max_net_speed)
-            disk_speed_text = format_speed(disk_speed_bits)
-
-            self.last_net_bytes = current_net_bytes
-            self.last_disk_bytes = current_disk_bytes
-            self.last_time = current_time
-
+            cursor_pos = self.code_editor.index("insert")
+            if int(cursor_pos.split('.')[0]) == 1:
+                return "break"
+            text = self.clipboard_get()
             try:
-                total, used, free = shutil.disk_usage(".")
-                disk_text = f"ДИСК: Всего {total / (1024 ** 3):.1f}GB | Свободно {free / (1024 ** 3):.1f}GB | Занято {used / (1024 ** 3):.1f}GB"
+                self.code_editor.delete("sel.first", "sel.last")
             except Exception:
-                disk_text = "ДИСК: Ошибка модулей накопителя"
+                pass
+            self.code_editor.insert(self.code_editor.index("insert"), text)
+        except Exception:
+            pass
+        return "break"
 
-            self.stats_updated.emit({
-                "disk_text": disk_text,
-                "net_icon": net_icon,
-                "net_name": ssid_name,
-                "net_type": net_type,
-                "net_speed": net_speed_text,
-                "max_net": max_net_text,
-                "disk_speed": disk_speed_text
-            })
+    def custom_copy(self, event):
+        try:
+            selected_text = self.code_editor.get("sel.first", "sel.last")
+            self.clipboard_clear()
+            self.clipboard_append(selected_text)
+        except Exception:
+            pass
+        return "break"
 
-            usd_change = random.choice([-0.01, 0.00, 0.01])
-            eur_change = random.choice([-0.02, 0.00, 0.02])
+    def custom_select_all(self, event):
+        self.code_editor.tag_add("sel", "2.0", "end")
+        return "break"
 
-            self.base_usd = max(40.0, self.base_usd + usd_change)
-            self.base_eur = max(45.0, self.base_eur + eur_change)
+    # --- Таймеры и Дедлайны ---
+    def update_clock(self):
+        now = datetime.datetime.now()
+        self.clock_label.configure(text=now.strftime("%H:%M:%S"))
 
-            usd_arrow = '<span style="color:#22c55e;">▲</span>' if usd_change >= 0 else '<span style="color:#ef4444;">▼</span>'
-            eur_arrow = '<span style="color:#22c55e;">▲</span>' if eur_change >= 0 else '<span style="color:#ef4444;">▼</span>'
+        for task in tasks:
+            if task["deadline"] and not task["completed"] and not task["deadline_triggered"]:
+                if now >= task["deadline"]:
+                    task["deadline_triggered"] = True
+                    self.refresh_ui()
+                    messagebox.showwarning("⚠️ Дедлайн пропущен!", f"Время вышло:\n\"{task['title']}\"")
+        self.after(1000, self.update_clock)
 
-            marquee_line = (
-                f"/// КУРС ВАЛЮТ СЕТЬ: USD = {self.base_usd:.2f} UAH {usd_arrow} | "
-                f"EUR = {self.base_eur:.2f} UAH {eur_arrow} /// СИСТЕМА СИНХРОНИЗИРОВАНА /// &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;"
+    # --- Исполнение пользовательского Python кода ---
+    def append_to_terminal(self, text):
+        self.terminal_output.configure(state="normal")
+        self.terminal_output.insert("end", text)
+        self.terminal_output.see("end")
+        self.terminal_output.configure(state="disabled")
+
+    def run_code_thread(self):
+        self.terminal_output.configure(state="normal")
+        self.terminal_output.delete("0.0", "end")
+        self.terminal_output.configure(state="disabled")
+        self.run_button.configure(state="disabled", text="Выполнение...")
+
+        worker = threading.Thread(target=self.execute_user_code)
+        worker.daemon = True
+        worker.start()
+
+    def execute_user_code(self):
+        user_code = self.code_editor.get("2.0", "end")
+        old_stdout = sys.stdout
+        sys.stdout = CustomStdout(self.append_to_terminal)
+
+        global_vars = {"__builtins__": __builtins__, "tasks": tasks, "app": self}
+        local_vars = {}
+
+        try:
+            self.append_to_terminal(">>> Запуск скрипта...\n")
+            exec(user_code, global_vars, local_vars)
+            self.append_to_terminal("\n>>> Процесс завершился с кодом 0\n")
+        except Exception as e:
+            self.append_to_terminal(f"\n❌ Ошибка выполнения:\n{str(e)}\n")
+        finally:
+            sys.stdout = old_stdout
+            self.run_button.configure(state="normal", text="▶ Запустить код")
+
+    # --- Рендеринг интерфейса ---
+    def refresh_ui(self):
+        for widget in self.scrollable_frame.winfo_children():
+            widget.destroy()
+
+        for task in tasks:
+            task_id = task["id"]
+
+            item_frame = ctk.CTkFrame(self.scrollable_frame, fg_color="#2D2D2D", height=45)
+            item_frame.pack(fill="x", pady=4, padx=5)
+            item_frame.pack_propagate(False)
+
+            display_text = f"{task_id}. {task['title']}"
+            if task["timer"]:
+                display_text += f" ⏰ [Напоминание: {task['timer']}]"
+            if task["deadline"]:
+                status_str = f" [До: {task['deadline'].strftime('%d.%m %H:%M')}]"
+                if task["deadline_triggered"]:
+                    status_str += " ❌ ПРОСРОЧЕНО!"
+                display_text += status_str
+            if task["completed"]:
+                display_text += " (Выполнено)"
+
+            checkbox = ctk.CTkCheckBox(
+                item_frame, text=display_text, font=ctk.CTkFont(size=14),
+                command=lambda t_id=task_id: self.toggle_task(t_id)
             )
-            self.rates_ready.emit(marquee_line)
-
-            time.sleep(1.0)
-            counter += 1
-
-
-# ==============================================================================
-# СТИЛИЗОВАННЫЕ КОМПОНЕНТЫ ИНТЕРФЕЙСА
-# ==============================================================================
-class SmoothMarqueeWidget(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(22)
-        self.scroll_offset = 0.0
-        self.text_width = 0
-        self.doc = QTextDocument(self)
-        self.doc.setDefaultFont(QFont("Consolas", 10, QFont.Weight.Bold))
-
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.tick_scroll)
-        self.timer.start(16)
-
-    def set_html_text(self, html_text):
-        self.doc.setHtml(f"<span style='color: #38bdf8;'>{html_text}</span>")
-        self.text_width = int(self.doc.idealWidth())
-        self.doc.setHtml(f"<span style='color: #38bdf8;'>{html_text}{html_text}{html_text}</span>")
-        self.update()
-
-    def tick_scroll(self):
-        if self.text_width <= 0: return
-        self.scroll_offset += 0.85
-        if self.scroll_offset >= self.text_width: self.scroll_offset = 0.0
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.translate(-self.scroll_offset, 0)
-        self.doc.drawContents(painter, QRectF(0, 0, self.text_width * 3, self.height()))
-
-
-class NexusStatusConsole(QFrame):
-    def __init__(self, marquee_widget, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(480, 155)
-        self.setStyleSheet(
-            "QFrame { background-color: rgba(7, 10, 19, 0.65); border: 1px solid rgba(56, 189, 248, 0.2); border-radius: 12px; }")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 14, 18, 14)
-
-        header = QLabel("СИСТЕМНЫЙ СТАТУС:")
-        header.setFont(QFont(CONFIG["style"]["font_family"], 9, QFont.Weight.Bold))
-        header.setStyleSheet(f"color: {CONFIG['brand']['accent_color']}; border: none; background: transparent;")
-        layout.addWidget(header)
-        layout.addStretch()
-
-        self.log_area = QLabel("ДИСК: Инициализация...")
-        self.log_area.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
-        self.log_area.setStyleSheet("color: #a7f3d0; border: none; background: transparent;")
-        layout.addWidget(self.log_area)
-
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setStyleSheet("background-color: rgba(56, 189, 248, 0.15); border: none; height: 1px;")
-        layout.addWidget(line)
-        layout.addWidget(marquee_widget)
-
-    def update_disk_ui(self, text):
-        self.log_area.setText(text)
-
-
-class NexusNetworkConsole(QFrame):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(480, 155)
-        self.setStyleSheet(
-            "QFrame { background-color: rgba(7, 10, 19, 0.65); border: 1px solid rgba(56, 189, 248, 0.2); border-radius: 12px; }")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 14, 18, 14)
-
-        header = QLabel("СЕТЕВОЙ МОНИТОРИНГ И ПРИВИЛЕГИИ:")
-        header.setFont(QFont(CONFIG["style"]["font_family"], 9, QFont.Weight.Bold))
-        header.setStyleSheet(f"color: {CONFIG['brand']['accent_color']}; border: none; background: transparent;")
-        layout.addWidget(header)
-        layout.addStretch()
-
-        net_stats_layout = QHBoxLayout()
-        net_stats_layout.setSpacing(15)
-
-        self.labels = {}
-        stats_data = [
-            {"id": "net", "title": " СЕТЬ", "color": "#38bdf8"},
-            {"id": "max", "title": " МАКС.", "color": "#38bdf8"},
-            {"id": "disk", "title": "— ИСП. ДИСКА", "color": "#22c55e"}
-        ]
-
-        for stat in stats_data:
-            box = QVBoxLayout()
-            box.setSpacing(1)
-            t_lbl = QLabel(stat["title"])
-            t_lbl.setFont(QFont(CONFIG["style"]["font_family"], 8, QFont.Weight.Bold))
-            t_lbl.setStyleSheet(f"color: {stat['color']}; border: none; background: transparent;")
-
-            v_lbl = QLabel("0 бит/с")
-            v_lbl.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
-            v_lbl.setStyleSheet("color: #ffffff; border: none; background: transparent;")
-
-            box.addWidget(t_lbl)
-            box.addWidget(v_lbl)
-            net_stats_layout.addLayout(box)
-            self.labels[stat["id"]] = v_lbl
-
-        net_stats_layout.addStretch()
-        layout.addLayout(net_stats_layout)
-
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setStyleSheet("background-color: rgba(56, 189, 248, 0.15); border: none; height: 1px;")
-        layout.addWidget(line)
-
-        meta_layout = QHBoxLayout()
-        self.net_lbl = QLabel("📡 СЛУЖБА: Поиск сети...")
-        self.net_lbl.setFont(QFont("Consolas", 9, QFont.Weight.Medium))
-        self.net_lbl.setStyleSheet("color: #64748b; border: none; background: transparent;")
-
-        self.admin_lbl = QLabel()
-        self.admin_lbl.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
-        self.admin_lbl.setStyleSheet("color: #64748b; border: none; background: transparent;")
-
-        meta_layout.addWidget(self.net_lbl)
-        meta_layout.addStretch()
-        meta_layout.addWidget(self.admin_lbl)
-        layout.addLayout(meta_layout)
-
-        self.refresh_static_status()
-
-    def refresh_static_status(self, force_root=False):
-        is_admin = check_is_admin() or force_root
-        status_text = "<span style='color:#22c55e;'>АКТИВНЫ // ROOT</span>" if is_admin else "<span style='color:#ef4444;'>ОГРАНИЧЕНЫ</span>"
-        self.admin_lbl.setText(f"ПРАВА: {status_text}")
-
-    def update_network_ui(self, data):
-        self.net_lbl.setText(
-            f"<span style='font-size: 11pt;'>{data['net_icon']}</span> СЛУЖБА: <span style='color:#f1f5f9;'>{data['net_name']}</span> <span style='color:#475569; font-size: 7.5pt;'>[{data['net_type']}]</span>")
-        if "net_speed" in data: self.labels["net"].setText(data["net_speed"])
-        if "max_net" in data: self.labels["max"].setText(data["max_net"])
-        if "disk_speed" in data: self.labels["disk"].setText(data["disk_speed"])
-
-
-class NexusMenuButton(QFrame):
-    clicked = pyqtSignal(str)
-
-    def __init__(self, btn_id, title, subtitle, width=320, height=58, parent=None):
-        super().__init__(parent)
-        self.btn_id = btn_id
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedSize(width, height)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(15, 6, 15, 6)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        self.title_label = QLabel(title)
-        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.title_label.setFont(QFont(CONFIG["style"]["font_family"], 11, QFont.Weight.Bold))
-
-        self.subtitle_label = QLabel(subtitle)
-        self.subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.subtitle_label.setFont(QFont(CONFIG["style"]["font_family"], 8, QFont.Weight.Medium))
-
-        layout.addWidget(self.title_label)
-        layout.addWidget(self.subtitle_label)
-        self.apply_styles(hover=False)
-
-    def apply_styles(self, hover=False):
-        s = CONFIG["style"]
-        bg, border, text_color, subtext_color = (s["btn_hover_bg"], s["btn_hover_border"], s["btn_hover_text"],
-                                                 s["btn_hover_subtext"]) if hover else (s["btn_bg"], s["btn_border"],
-                                                                                        s["btn_text"], s["btn_subtext"])
-        self.setStyleSheet(
-            f"QFrame {{ background-color: {bg}; border: 1px solid {border}; border-radius: {s['border_radius']}; }}")
-        self.title_label.setStyleSheet(f"color: {text_color}; border: none; background: transparent;")
-        self.subtitle_label.setStyleSheet(f"color: {subtext_color}; border: none; background: transparent;")
-
-    def enterEvent(self, event):
-        self.apply_styles(hover=True); super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self.apply_styles(hover=False); super().leaveEvent(event)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.setStyleSheet(
-                f"QFrame {{ background-color: rgba(10, 15, 30, 0.9); border: 1px solid {CONFIG['style']['btn_hover_border']}; border-radius: {CONFIG['style']['border_radius']}; }}")
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.apply_styles(hover=True);
-            self.clicked.emit(self.btn_id)
-        super().mouseReleaseEvent(event)
-
-
-class NexusAdminDialog(QFrame):
-    closed = pyqtSignal(bool)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setGeometry(parent.rect())
-        self.setStyleSheet("background-color: rgba(5, 8, 16, 0.88); border: none;")
-
-        self.card = QFrame(self)
-        self.card.setFixedSize(460, 310)
-        self.card.setStyleSheet(
-            "QFrame { background-color: #070a13; border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 12px; }")
-        self.center_card()
-
-        self.card_layout = QVBoxLayout(self.card)
-        self.card_layout.setContentsMargins(25, 22, 25, 22)
-
-        self.title = QLabel("ЗАПРОС ПОВЫШЕНИЯ ПРИВИЛЕГИЙ")
-        self.title.setFont(QFont(CONFIG["style"]["font_family"], 12, QFont.Weight.Bold))
-        self.title.setStyleSheet(f"color: {CONFIG['brand']['accent_color']}; border: none; background: transparent;")
-        self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.card_layout.addWidget(self.title)
-
-        self.desc = QLabel(
-            "Для полного низкоуровневого анализа дисков SYS-Choke, доступа к защищенным секторам MFT и системным логам требуется авторизация уровня ядра (NT AUTHORITY\\SYSTEM).")
-        self.desc.setFont(QFont(CONFIG["style"]["font_family"], 9, QFont.Weight.Medium))
-        self.desc.setStyleSheet("color: #94a3b8; border: none; background: transparent;")
-        self.desc.setWordWrap(True)
-        self.desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.card_layout.addWidget(self.desc)
-        self.card_layout.addStretch()
-
-        self.status_log = QLabel("")
-        self.status_log.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
-        self.status_log.setStyleSheet("color: #38bdf8; border: none; background: transparent;")
-        self.status_log.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.card_layout.addWidget(self.status_log)
-
-        self.progress_line = QFrame()
-        self.progress_line.setFixedHeight(4)
-        self.progress_line.setStyleSheet("background-color: rgba(56, 189, 248, 0.1); border-radius: 2px;")
-        self.progress_bar = QFrame(self.progress_line)
-        self.progress_bar.setFixedHeight(4)
-        self.progress_bar.setStyleSheet("background-color: #38bdf8; border-radius: 2px;")
-        self.progress_bar.resize(0, 4)
-        self.progress_line.hide()
-        self.card_layout.addWidget(self.progress_line)
-
-        self.separator = QFrame()
-        self.separator.setFrameShape(QFrame.Shape.HLine)
-        self.separator.setStyleSheet("background-color: rgba(56, 189, 248, 0.2); border: none; height: 1px;")
-        self.card_layout.addWidget(self.separator)
-
-        self.grant_btn = NexusMenuButton("grant", "Предоставить права", "ИНИЦИАЛИЗАЦИЯ ROOT-ДОСТУПА", width=400,
-                                         height=48)
-        self.grant_btn.clicked.connect(self.start_access_animation)
-        self.card_layout.addWidget(self.grant_btn, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        self.back_btn = NexusMenuButton("back", "Назад в меню", "ВЕРНУТЬСЯ В ОСНОВНОЙ ИНТЕРФЕЙС", width=400, height=48)
-        self.back_btn.clicked.connect(self.close_dialog)
-        self.back_btn.hide()
-        self.card_layout.addWidget(self.back_btn, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        self.animation_steps = ["Подключение к подсистеме безопасности Windows...",
-                                "Генерация токена доступа привилегий...",
-                                "Обход ограничений дескрипторов безопасности...", "Локальный токен успешно перехвачен!"]
-        self.current_step = 0
-        self.anim_timer = QTimer(self)
-        self.anim_timer.timeout.connect(self.advance_animation)
-
-    def center_card(self):
-        if self.parent():
-            p_rect = self.parent().rect()
-            self.card.move((p_rect.width() - self.card.width()) // 2, (p_rect.height() - self.card.height()) // 2)
-
-    def start_access_animation(self):
-        self.grant_btn.hide();
-        self.separator.hide();
-        self.desc.hide()
-        self.progress_line.show();
-        self.anim_timer.start(500);
-        self.advance_animation()
-
-    def advance_animation(self):
-        if self.current_step < len(self.animation_steps):
-            self.status_log.setText(self.animation_steps[self.current_step])
-            self.progress_bar.resize(
-                int((self.current_step + 1) / len(self.animation_steps) * self.progress_line.width()), 4)
-            self.current_step += 1
-        else:
-            self.anim_timer.stop();
-            self.show_final_status()
-
-    def show_final_status(self):
-        self.progress_line.hide()
-        self.title.setText("ДОСТУП ПРЕДОСТАВЛЕН")
-        self.title.setStyleSheet("color: #22c55e; border: none; background: transparent;")
-        self.desc.setText(
-            "Авторизация завершена.\nЭмулятор ядра: Сессия SYS-Choke переведена в режим ROOT.\nВсе модули чтения низкоуровневых таблиц MFT активны.")
-        self.desc.setStyleSheet("color: #e2e8f0; border: none; background: transparent;");
-        self.desc.show()
-        self.status_log.hide();
-        self.separator.show();
-        self.back_btn.show()
-
-    def close_dialog(self):
-        self.closed.emit(True); self.hide(); self.deleteLater()
-
-
-# ==============================================================================
-# ГЛАВНОЕ ОКНО ПРИЛОЖЕНИЯ
-# ==============================================================================
-class NexusLauncher(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle(CONFIG["window"]["title"])
-        self.resize(CONFIG["window"]["width"], CONFIG["window"]["height"])
-
-        self.bg_pixmap = QPixmap()
-        self.resolve_background()
-
-        self.central_widget = QWidget(self)
-        self.setCentralWidget(self.central_widget)
-        self.main_layout = QVBoxLayout(self.central_widget)
-        self.main_layout.setContentsMargins(40, 35, 40, 35)
-
-        # 1. БРЕНДИНГ
-        self.brand_container = QWidget()
-        brand_layout = QVBoxLayout(self.brand_container)
-        self.title_label = QLabel(CONFIG["brand"]["title"])
-        self.title_label.setFont(QFont(CONFIG["style"]["font_family"], 32, QFont.Weight.ExtraBold))
-        self.subtitle_label = QLabel(CONFIG["brand"]["subtitle"])
-        self.subtitle_label.setFont(QFont(CONFIG["style"]["font_family"], 9, QFont.Weight.DemiBold))
-        self.subtitle_label.setStyleSheet(f"color: {CONFIG['brand']['accent_color']};")
-        brand_layout.addWidget(self.title_label, alignment=Qt.AlignmentFlag.AlignCenter)
-        brand_layout.addWidget(self.subtitle_label, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.main_layout.addWidget(self.brand_container)
-        self.main_layout.addSpacerItem(QSpacerItem(20, 10, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding))
-
-        # 2. КОНСОЛИ МОНИТОРИНГА
-        self.consoles_container = QWidget()
-        consoles_layout = QHBoxLayout(self.consoles_container)
-        self.marquee = SmoothMarqueeWidget()
-        self.status_console = NexusStatusConsole(self.marquee)
-        self.network_console = NexusNetworkConsole()
-        consoles_layout.addWidget(self.status_console)
-        consoles_layout.addWidget(self.network_console)
-        self.main_layout.addWidget(self.consoles_container, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.main_layout.addSpacerItem(QSpacerItem(20, 10, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding))
-
-        # 3. КНОПКИ МЕНЮ
-        self.buttons_container = QWidget()
-        self.buttons_layout = QVBoxLayout(self.buttons_container)
-        self.buttons, self.effects = [], []
-
-        for btn_data in CONFIG["buttons"]:
-            btn = NexusMenuButton(btn_data["id"], btn_data["title"], btn_data["subtitle"])
-            btn.clicked.connect(self.handle_action)
-            effect = QGraphicsOpacityEffect(btn)
-            btn.setGraphicsEffect(effect)
-            self.buttons_layout.addWidget(btn, alignment=Qt.AlignmentFlag.AlignCenter)
-            self.buttons.append(btn)
-            self.effects.append(effect)
-
-        self.main_layout.addWidget(self.buttons_container)
-        self.main_layout.addSpacerItem(QSpacerItem(20, 10, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding))
-
-        # АДМИН-КНОПКА
-        self.admin_btn = NexusMenuButton("admin_rights", "Права Администратора", "ПРОВЕРКА ПРИВИЛЕГИЙ", width=240,
-                                         height=50, parent=self.central_widget)
-        self.admin_btn.clicked.connect(self.handle_action)
-        self.admin_effect = QGraphicsOpacityEffect(self.admin_btn)
-        self.admin_btn.setGraphicsEffect(self.admin_effect)
-
-        self.brand_opacity = QGraphicsOpacityEffect(self.brand_container);
-        self.brand_container.setGraphicsEffect(self.brand_opacity)
-        self.consoles_opacity = QGraphicsOpacityEffect(self.consoles_container);
-        self.consoles_container.setGraphicsEffect(self.consoles_opacity)
-
-        # ЗАПУСК МОНИТОРИНГА
-        self.monitor_thread = SystemMonitorWorker()
-        self.monitor_thread.rates_ready.connect(self.marquee.set_html_text)
-        self.monitor_thread.stats_updated.connect(self.handle_async_stats)
-        self.monitor_thread.start()
-
-        self.trigger_entrance_animations()
-
-    def handle_async_stats(self, data):
-        self.status_console.update_disk_ui(data["disk_text"])
-        self.network_console.update_network_ui(data)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.admin_btn.move(25, self.central_widget.height() - self.admin_btn.height() - 25)
-
-    def resolve_background(self):
-        bg_path = CONFIG["window"]["background_image"]
-        if not os.path.exists(bg_path):
-            for file in os.listdir('.'):
-                if file.startswith("case-study-images") and file.lower().endswith(('.png', '.jpg', '.jpeg')):
-                    bg_path = file;
+            checkbox.pack(side="left", padx=15, pady=10)
+            if task["completed"]:
+                checkbox.select()
+
+            delete_btn = ctk.CTkButton(
+                item_frame, text="❌", width=35, height=30, fg_color="transparent", hover_color="#FF3333",
+                command=lambda t_id=task_id: self.delete_task(t_id)
+            )
+            delete_btn.pack(side="right", padx=10, pady=7)
+
+            settings_btn = ctk.CTkButton(
+                item_frame, text="•••", width=35, height=30, fg_color="transparent", text_color="#2D2D2D",
+                hover_color="#444444",
+                command=lambda t_title=task["title"]: self.show_task_options(t_title)
+            )
+            settings_btn.pack(side="right", padx=5, pady=7)
+
+            def on_enter(event, btn=settings_btn):
+                btn.configure(text_color="#FFFFFF")
+
+            def on_leave(event, btn=settings_btn):
+                btn.configure(text_color="#2D2D2D")
+
+            item_frame.bind("<Enter>", on_enter)
+            item_frame.bind("<Leave>", on_leave)
+
+    def show_task_options(self, task_title):
+        choice_window = ctk.CTkToplevel(self)
+        choice_window.title("Параметры времени")
+        choice_window.geometry("400x150")
+        choice_window.resizable(False, False)
+        choice_window.transient(self)
+        choice_window.grab_set()
+
+        label = ctk.CTkLabel(choice_window, text="Что вы хотите настроить?", font=ctk.CTkFont(size=14, weight="bold"))
+        label.pack(pady=15)
+
+        btn_timer = ctk.CTkButton(choice_window, text="⏰ Будильник (сек)",
+                                  command=lambda: [choice_window.destroy(), self.set_task_timer(task_title)], width=140)
+        btn_timer.pack(side="left", padx=25, pady=10)
+
+        btn_deadline = ctk.CTkButton(choice_window, text="🏁 Дедлайн (ДД.ММ ЧЧ:ММ)",
+                                     command=lambda: [choice_window.destroy(), self.set_task_deadline(task_title)],
+                                     width=170)
+        btn_deadline.pack(side="right", padx=25, pady=10)
+
+    def set_task_timer(self, task_title):
+        seconds = simpledialog.askinteger("Установка будильника",
+                                          f"Через сколько секунд напомнить о:\n\"{task_title}\"?", parent=self,
+                                          minvalue=1, maxvalue=86400)
+        if seconds:
+            target_time = time.strftime("%H:%M:%S", time.localtime(time.time() + seconds))
+            for task in tasks:
+                if task["title"] == task_title:
+                    task["timer"] = target_time
                     break
-        self.bg_pixmap.load(bg_path)
+            self.refresh_ui()
+            self.after(seconds * 1000, lambda: self.trigger_alarm(task_title))
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        rect = self.rect()
-        if not self.bg_pixmap.isNull():
-            scaled = self.bg_pixmap.scaled(rect.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                                           Qt.TransformationMode.SmoothTransformation)
-            painter.drawPixmap((rect.width() - scaled.width()) // 2, (rect.height() - scaled.height()) // 2, scaled)
-        else:
-            gradient = QLinearGradient(0, 0, 0, rect.height())
-            gradient.setColorAt(0.0, QColor("#090d16"));
-            gradient.setColorAt(1.0, QColor(CONFIG["window"]["fallback_bg"]))
-            painter.fillRect(rect, QBrush(gradient))
-        painter.fillRect(rect, QColor(5, 8, 16, CONFIG["window"]["overlay_opacity"]))
+    def set_task_deadline(self, task_title):
+        time_str = simpledialog.askstring("Установка дедлайна",
+                                          "Введите дату и время в формате ДД.ММ ЧЧ:ММ\n(Например: 05.07 15:45):",
+                                          parent=self)
+        if time_str:
+            try:
+                now = datetime.datetime.now()
+                parsed_time = datetime.datetime.strptime(time_str.strip(), "%d.%m %H:%M")
+                deadline_dt = parsed_time.replace(year=now.year)
+                for task in tasks:
+                    if task["title"] == task_title:
+                        task["deadline"] = deadline_dt
+                        task["deadline_triggered"] = False
+                        break
+                self.refresh_ui()
+            except ValueError:
+                messagebox.showerror("Ошибка формата", "Используйте строго формат ДД.ММ ЧЧ:ММ\nПример: 04.07 22:30")
 
-    def trigger_entrance_animations(self):
-        self.anim_group = QSequentialAnimationGroup()
-        for e, d in [(self.brand_opacity, 300), (self.consoles_opacity, 250)]:
-            a = QPropertyAnimation(e, b"opacity");
-            a.setDuration(d);
-            a.setStartValue(0.0);
-            a.setEndValue(1.0)
-            self.anim_group.addAnimation(a)
-        for effect in self.effects:
-            a = QPropertyAnimation(effect, b"opacity");
-            a.setDuration(120);
-            a.setStartValue(0.0);
-            a.setEndValue(1.0)
-            self.anim_group.addAnimation(a)
-        a = QPropertyAnimation(self.admin_effect, b"opacity");
-        a.setDuration(180);
-        a.setStartValue(0.0);
-        a.setEndValue(1.0)
-        self.anim_group.addAnimation(a)
-        self.anim_group.start()
-
-    def handle_action(self, btn_id):
-        if btn_id == "exit":
-            self.close()
-        elif btn_id == "admin_rights":
-            self.admin_dialog = NexusAdminDialog(self.central_widget)
-            self.admin_dialog.closed.connect(self.apply_local_root)
-            self.admin_dialog.show()
-
-    def apply_local_root(self, success):
-        if success: self.network_console.refresh_static_status(force_root=True)
+    def trigger_alarm(self, task_title):
+        for task in tasks:
+            if task["title"] == task_title:
+                task["timer"] = None
+                break
+        self.refresh_ui()
+        messagebox.showinfo("⏰ Будильник задач!", f"Время изменилось! Пора делать:\n\"{task_title}\"")
 
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    launcher = NexusLauncher()
-    launcher.show()
-    sys.exit(app.exec())
+    app = TodoApp()
+    app.mainloop()
